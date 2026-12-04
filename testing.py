@@ -1,4 +1,3 @@
-#-------------------------------------Imports Libraries--------------------------------------------
 import os
 from pathlib import Path
 
@@ -11,251 +10,460 @@ from skimage.metrics import structural_similarity as ssim
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 from tqdm import tqdm
-
 from training import VariationalAutoencoder
-
-#------------------------------------- Configuration-----------------------------------------------
+#  PARAMETERS
 
 IMAGE_SIZE = 256
-LATENT_DIM = 10
-BATCH_SIZE = 32
-
-MANUAL_THRESHOLD = 20
+TOP_K = 10
+TOLERANCE = 0.20
+INITIAL_WINDOW_SIZE = 3
+WINDOW_SIZE = 3
+MANUAL_THRESHOLD = 10
 MIN_AREA = 100
+MERGE_DISTANCE = 10
 CLOSING_SIZE = 3
-
-DATASET_DIR = Path("PATH_TO_YOUR_DATASET")
-TRAIN_DIR = DATASET_DIR / "Training"
-TEST_DIR = Path("PATH_TO_YOUR_TEST_IMAGES")
-CHECKPOINT_PATH = Path("models/vae_model.pth")
-
-OUTPUT_DIR = Path("results")
-CSV_PATH = OUTPUT_DIR / "folder_results.csv"
-HIGHLIGHT_DIR = OUTPUT_DIR / "highlighted"
-MASK_DIR = OUTPUT_DIR / "masks"
-
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-transform = transforms.Compose([transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),transforms.ToTensor(),])
+IMAGE_EXTENSIONS = (".png",".jpg",".jpeg",".bmp",".tif",".tiff")
 
-SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+def load_rgb_image(image_path):
 
-#------------------------------------- Load the trained VAE-------------------------------------------
-def load_model():
-    if not CHECKPOINT_PATH.is_file():
-        raise FileNotFoundError(f"Checkpoint not found: {CHECKPOINT_PATH}\n"
-            "Train the model first or provide the checkpoint path.")
-
-    model = VariationalAutoencoder().to(DEVICE)
-
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location=DEVICE, weights_only=True,)
-
-    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-        checkpoint = checkpoint["model_state_dict"]
-
-    model.load_state_dict(checkpoint)
-    model.eval()
-
-    print(f"Model loaded on {DEVICE}")
-    return model
-#------------------------------------- Load reference dataset--------------------------------------
-def load_reference_data():
-    if not TRAIN_DIR.is_dir():
-        raise FileNotFoundError(f"Training reference folder not found: {TRAIN_DIR}")
-
-    train_dataset = datasets.ImageFolder(root=str(TRAIN_DIR), transform=transform,)
-
-    if len(train_dataset) == 0:
-        raise ValueError("No training images were found.")
-
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0, pin_memory=torch.cuda.is_available(),)
-
-    return train_dataset, train_loader
-
-#-------------------------------------Extract latent means for reference images---------------------
-def extract_training_mu(model, train_loader):
-    latent_vectors = []
-
-    with torch.no_grad():
-        for images, labels in tqdm(train_loader, desc="Extracting training features"):
-            images = images.to(DEVICE)
-            recon, mu, logvar = model(images)
-            latent_vectors.append(mu.cpu().numpy())
-
-    if not latent_vectors:
-        raise ValueError("Could not extract training latent vectors.")
-
-    train_mu = np.concatenate(latent_vectors, axis=0)
-
-    if train_mu.shape[1] != LATENT_DIM:
-        raise ValueError(f"Expected latent dimension {LATENT_DIM}; "
-            f"received {train_mu.shape[1]}.")
-
-    return train_mu
-#-------------------------------------Mahalanobis distance and Top-10 retrieval----------------------
-
-def calculate_covariance_inverse(train_mu):
-    covariance = np.cov(train_mu, rowvar=False)
-    covariance += 1e-6 * np.eye(train_mu.shape[1])
-    return np.linalg.pinv(covariance)
-
-
-def get_top10_mahalanobis(train_mu, test_mu, covariance_inverse, train_dataset):
-    difference = train_mu - test_mu.reshape(1, -1)
-
-    squared_distances = np.einsum("ij,jk,ik->i", difference, covariance_inverse, difference,)
-
-    distances = np.sqrt(np.maximum(squared_distances, 0.0))
-    indices = np.argsort(distances)[:min(10, len(distances))]
-
-    return [{ "path": train_dataset.samples[int(i)][0], "distance": float(distances[i]),} for i in indices]
-
-#-------------------------------------Extract latent mean for one test image-------------------------
-def extract_test_mu(model, image_path):
     image = Image.open(image_path).convert("RGB")
-    image_tensor = transform(image).unsqueeze(0).to(DEVICE)
 
-    with torch.no_grad():
-        recon, mu, logvar = model(image_tensor)
+    image = image.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BILINEAR)
 
-    return mu.squeeze(0).cpu().numpy()
-#------------------------------------- SSIM ranking-----------------------------------------------------
-def load_grayscale(image_path):
-    image = Image.open(image_path).convert("L")
-    image = image.resize((IMAGE_SIZE, IMAGE_SIZE))
     return np.asarray(image, dtype=np.uint8)
 
 
-def rank_by_ssim(test_path, candidates):
-    test_image = load_grayscale(test_path)
-    ranked = []
+def image_to_tensor(image):
+   
+    image = image.astype(np.float32) / 255.0
 
-    for candidate in candidates:
-        reference_image = load_grayscale(candidate["path"])
+    tensor = torch.from_numpy(image)
 
-        score = ssim(test_image, reference_image, data_range=255,)
-        ranked.append({**candidate, "ssim": float(score),})
+    tensor = tensor.permute(2, 0, 1)
 
-    return sorted(ranked,key=lambda item: item["ssim"],reverse=True,)
+    tensor = tensor.unsqueeze(0)
 
-#------------------------------------- localization--------------------------------------
-def localize(test_path, reference_path):
-    test_image = Image.open(test_path).convert("RGB")
-    reference_image = Image.open(reference_path).convert("RGB")
+    return tensor.to(DEVICE)
 
-    test_image = test_image.resize((IMAGE_SIZE, IMAGE_SIZE))
-    reference_image = reference_image.resize((IMAGE_SIZE, IMAGE_SIZE))
+def extract_latent_mu(vae, image):
 
-    test_array = np.asarray(test_image, dtype=np.uint8)
-    reference_array = np.asarray(reference_image, dtype=np.uint8)
+    tensor = image_to_tensor(image)
 
-    difference = np.abs(test_array.astype(np.float32) - reference_array.astype(np.float32)).mean(axis=2)
+    with torch.no_grad():
 
-    mask = difference >= MANUAL_THRESHOLD
+        encoder_output = vae.encoder(tensor)
 
-    mask = binary_opening(mask)
-    mask = binary_closing(mask,structure=np.ones((CLOSING_SIZE, CLOSING_SIZE), dtype=bool,),)
+        mu = encoder_output[0]
 
-    components, count = label(mask)
-    final_mask = np.zeros_like(mask, dtype=bool)
-    largest_area = 0
+    return mu.detach().cpu().numpy().reshape(-1)
+def calculate_mahalanobis_parameters(all_mu):
 
-    for component_id in range(1, count + 1):
-        component = components == component_id
-        area = int(component.sum())
+    if isinstance(all_mu, torch.Tensor):
+        all_mu = all_mu.detach().cpu().numpy()
 
-        if area >= MIN_AREA and area > largest_area:
-            largest_area = area
-            final_mask = component
+    all_mu = np.asarray(all_mu, dtype=np.float64)
 
-    final_pixels = int(final_mask.sum())
-    percentage = 100.0 * final_pixels / final_mask.size
+    covariance_matrix = np.cov(all_mu, rowvar=False)
 
-    highlighted = test_array.copy()
-    highlighted[final_mask] = [255, 0, 0]
+    covariance_matrix = np.atleast_2d(covariance_matrix)
 
-    return final_pixels, percentage, final_mask, highlighted
+    covariance_inverse = np.linalg.pinv(covariance_matrix)
 
-def find_images(folder):
-    if not folder.is_dir():
-        raise FileNotFoundError( f"Test folder not found: {folder}")
+    return covariance_inverse
+def calculate_mahalanobis_distances(test_mu, all_mu, covariance_inverse):
 
-    return sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS)
+    test_mu = np.asarray(test_mu, dtype=np.float64)
+
+    if isinstance(all_mu, torch.Tensor):
+        all_mu = all_mu.detach().cpu().numpy()
+
+    all_mu = np.asarray(all_mu, dtype=np.float64)
+
+    differences = all_mu - test_mu
+
+    distances_squared = np.einsum("ij,jk,ik->i", differences, covariance_inverse, differences)
+
+    distances_squared = np.maximum(distances_squared, 0.0)
+
+    return np.sqrt(distances_squared)
 
 
-def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    HIGHLIGHT_DIR.mkdir(parents=True, exist_ok=True)
-    MASK_DIR.mkdir(parents=True, exist_ok=True)
+def retrieve_top_k_references(distances, train_image_paths):
+   
+    k = min(TOP_K, len(distances))
 
-    model = load_model()
-    train_dataset, train_loader = load_reference_data()
+    top_indices = np.argsort(distances)[:k]
 
-    train_mu = extract_training_mu(model, train_loader)
-    covariance_inverse = calculate_covariance_inverse(train_mu)
+    top_paths = [train_image_paths[index]for index in top_indices]
 
-    test_images = find_images(TEST_DIR)
+    top_distances = distances[top_indices]
 
-    if not test_images:
-        raise ValueError(f"No test images found in {TEST_DIR}")
+    return top_indices, top_paths, top_distances
 
-    results = []
+def calculate_grayscale_ssim(test_image, reference_image):
 
-    for test_path in tqdm(test_images, desc="Processing test images"):
-        try:
-            test_mu = extract_test_mu(model, test_path)
+    test_gray = np.mean(test_image.astype(np.float32),axis=2)
 
-            top10 = get_top10_mahalanobis(train_mu, test_mu, covariance_inverse, train_dataset,)
-            ranked = rank_by_ssim(test_path, top10)
+    reference_gray = np.mean(reference_image.astype(np.float32), axis=2)
 
-            if not ranked:
-                continue
+    score = structural_similarity(test_gray, reference_gray, data_range=255, gaussian_weights=True, sigma=1.5, use_sample_covariance=False)
 
-            top1 = ranked[0]
-            reference_path = top1["path"]
+    return float(score)
 
-            pixels, percentage, mask, highlighted = localize(test_path, reference_path,)
+def select_top1_reference(test_image, top_paths, top_indices, all_mahalanobis_distances):
+    best_ssim = -np.inf
 
-            prediction = "OOD" if pixels >= MIN_AREA else "ID"
+    best_reference = None
 
-            relative_path = test_path.relative_to(TEST_DIR)
-            safe_name = "__".join(relative_path.parts)
-            stem = Path(safe_name).stem
+    best_reference_path = None
 
-            highlight_path = HIGHLIGHT_DIR / f"{stem}_highlight.png"
-            mask_path = MASK_DIR / f"{stem}_mask.png"
+    best_reference_index = None
 
-            Image.fromarray(highlighted).save(highlight_path)
-            Image.fromarray(mask.astype(np.uint8) * 255).save(mask_path)
+    best_mahalanobis = None
 
-            row = {"Test_Image": str(test_path),
-                "Top1_Mahalanobis_Image": top10[0]["path"],
-                "Top1_Mahalanobis_Distance": top10[0]["distance"],
-                "Top1_SSIM_Image": reference_path,
-                "Top1_SSIM": top1["ssim"],
-                "Final_Pixels": pixels,
-                "Highlighted_Percentage": percentage,
-                "Prediction": prediction,
-                "Highlighted_Image": str(highlight_path),
-                "Mask_Image": str(mask_path), }
+    for index, reference_path in zip(top_indices, top_paths):
 
-            for rank, candidate in enumerate(ranked, start=1):
-                row[f"SSIM_Rank_{rank}_Image"] = candidate["path"]
-                row[f"SSIM_Rank_{rank}_Score"] = candidate["ssim"]
+        reference_image = load_rgb_image(reference_path)
 
-            results.append(row)
+        ssim_score = calculate_grayscale_ssim(test_image, reference_image)
 
-        except Exception as error:
-            print(f"\nError processing {test_path}: {error}")
+        if ssim_score > best_ssim:
 
-    results_df = pd.DataFrame(results)
-    results_df.to_csv(CSV_PATH, index=False)
+            best_ssim = ssim_score
 
-    if not results_df.empty:
-        print("OOD predictions:", int((results_df["Prediction"] == "OOD").sum()),)
-        print("ID predictions:", int((results_df["Prediction"] == "ID").sum()),)
+            best_reference = reference_image
+
+            best_reference_path = str(reference_path)
+
+            best_reference_index = int(index)
+
+            best_mahalanobis = float(all_mahalanobis_distances[index])
+
+    return (best_reference, best_reference_path, best_reference_index, best_ssim, best_mahalanobis)
+
+def calculate_rgb_euclidean_distance(test_image, reference_image):
+
+    test_array = test_image.astype(np.float64)
+
+    reference_array = reference_image.astype(np.float64)
+
+    difference = test_array - reference_array
+
+    distance = np.sqrt(np.sum(difference ** 2))
+
+    return float(distance)
+
+def calculate_image_scores(image_path, vae,all_mu,train_image_paths,covariance_inverse):
+
+    test_image = load_rgb_image(image_path)
+
+    test_mu = extract_latent_mu(vae, test_image)
+
+    distances = calculate_mahalanobis_distances(test_mu, all_mu, covariance_inverse)
+
+    top_indices, top_paths, top_distances = (retrieve_top_k_references( distances, train_image_paths))
+
+    (best_reference, best_reference_path, best_reference_index, best_ssim, best_mahalanobis) = select_top1_reference(
+        test_image, top_paths, top_indices, distances)
+
+    rgb_distance = calculate_rgb_euclidean_distance(test_image, best_reference)
+
+    return {"d_ssim": best_ssim, "d_mahalanobis": best_mahalanobis, "d_rgb": rgb_distance, "test_image": test_image,
+        "top1_reference": best_reference, "top1_reference_path": best_reference_path, "top1_reference_index": best_reference_index,
+        "top_k_indices": top_indices, "top_k_paths": [str(path) for path in top_paths], "top_k_mahalanobis": top_distances}
+def get_spawn_frame(image_path):
+    
+    filename = Path(image_path).stem
+
+    match = re.search(r"SpawnFrame[_-]?(\d+)",filename,re.IGNORECASE)
+
+    if match:
+        return int(match.group(1))
+
+    return float("inf")
 
 
-if __name__ == "__main__":
-    main()
+def natural_sort_key(image_path):
+   
+    filename = Path(image_path).name
 
+    return [int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", filename)]
+
+
+def sort_image_paths(image_paths):
+   
+    return sorted(image_paths, key=lambda path: (get_spawn_frame(path), natural_sort_key(path)))
+
+def discover_segment_folders(main_folder):
+
+    main_folder = Path(main_folder)
+
+    segment_folders = []
+
+    for folder in main_folder.iterdir():
+
+        if folder.is_dir() and folder.name.lower() not in {"ground_truth","gt","masks","prototypes","memory_images"}:
+
+            segment_folders.append(folder)
+
+    return sorted(segment_folders, key=lambda folder: natural_sort_key(folder.name))
+def get_segment_images(segment_folder):
+
+    segment_folder = Path(segment_folder)
+
+    image_paths = []
+
+    excluded_folders = {"ground_truth", "gt", "masks", "prototypes", "memory_images"}
+
+    for image_path in segment_folder.rglob("*"):
+
+        if not image_path.is_file():
+            continue
+
+        if image_path.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+
+        relative_parts = [part.lower()
+            for part in image_path.relative_to(segment_folder).parts[:-1]]
+
+        if any(part in excluded_folders for part in relative_parts):
+            continue
+
+        if get_actual_label(image_path) not in ("ID", "OOD"):
+            continue
+
+        image_paths.append(image_path)
+
+    return sort_image_paths(image_paths)
+def get_actual_label(image_path):
+
+    filename = Path(image_path).stem.upper()
+
+    if re.search(r"(^|[_-])OOD($|[_-])", filename):
+        return "OOD"
+
+    if re.search(r"(^|[_-])ID($|[_-])", filename):
+        return "ID"
+
+    return None
+
+def generate_localization_mask(test_image, reference_image):
+
+    test_array = test_image.astype(np.float32)
+
+    reference_array = reference_image.astype(np.float32)
+
+    absolute_difference = np.abs(test_array - reference_array)
+
+    difference_gray = np.mean(absolute_difference, axis=2)
+
+    binary_mask = (difference_gray >= MANUAL_THRESHOLD)
+
+    opening_structure = np.ones((3, 3), dtype=bool)
+
+    binary_mask = binary_opening(binary_mask, structure=opening_structure)
+
+    dilation_size = 2 * MERGE_DISTANCE + 1
+
+    dilation_structure = np.ones((dilation_size, dilation_size), dtype=bool)
+
+    binary_mask = binary_dilation(binary_mask, structure=dilation_structure)
+
+    labeled_mask, number_of_components = label(binary_mask)
+
+    final_mask = np.zeros(binary_mask.shape, dtype=bool)
+
+    if number_of_components > 0:
+
+        component_sizes = np.bincount(labeled_mask.ravel())
+
+        component_sizes[0] = 0
+
+        largest_component = np.argmax(component_sizes)
+
+        largest_area = component_sizes[largest_component]
+
+        if largest_area >= MIN_AREA:
+
+            final_mask = (labeled_mask == largest_component)
+
+    if CLOSING_SIZE > 1:
+
+        closing_structure = np.ones((CLOSING_SIZE, CLOSING_SIZE), dtype=bool)
+
+        final_mask = binary_closing(final_mask, structure=closing_structure)
+
+    final_mask = final_mask.astype(np.uint8)
+
+    highlighted_image = test_image.copy()
+
+    highlighted_image[final_mask == 1] = [255, 0, 0]
+
+    return final_mask, highlighted_image
+
+
+def calibrate_initial_window(calibration_images, vae, all_mu, train_image_paths, covariance_inverse):
+
+    calibration_records = []
+
+    rgb_window = []
+
+    for image_path in calibration_images:
+
+        scores = calculate_image_scores(image_path, vae, all_mu, train_image_paths, covariance_inverse)
+
+        rgb_window.append(scores["d_rgb"])
+
+        calibration_records.append({"image_path": str(image_path), "d_ssim": scores["d_ssim"], "d_mahalanobis": scores["d_mahalanobis"],
+
+            "d_rgb": scores["d_rgb"], "top1_reference_path": scores[ "top1_reference_path"]})
+
+    return calibration_records, rgb_window
+
+
+def process_one_segment(
+    segment_folder, vae, all_mu, train_image_paths, covariance_inverse
+):
+
+    segment_folder = Path(segment_folder)
+
+    image_paths = get_segment_images(segment_folder)
+
+    # Select ID images for initial calibration
+    id_images = [
+        path for path in image_paths
+        if get_actual_label(path) == "ID"
+    ]
+
+    id_images = sort_image_paths(id_images)
+
+    # First three ID images for calibration
+    calibration_images = id_images[:INITIAL_WINDOW_SIZE]
+
+    if len(calibration_images) < INITIAL_WINDOW_SIZE:
+        raise ValueError(
+            f"{segment_folder.name} has only {len(calibration_images)} "
+            f"ID images. At least {INITIAL_WINDOW_SIZE} are required."
+        )
+
+    calibration_paths = {
+        str(path.resolve()) for path in calibration_images
+    }
+
+    calibration_records, rgb_window = calibrate_initial_window(
+        calibration_images,
+        vae,
+        all_mu,
+        train_image_paths,
+        covariance_inverse
+    )
+
+    # Remaining ID and OOD images in chronological order
+    processing_images = [
+        path for path in image_paths
+        if str(path.resolve()) not in calibration_paths
+    ]
+
+    processing_images = sort_image_paths(processing_images)
+
+    detection_records = []
+    predicted_masks = {}
+    
+
+    for image_path in processing_images:
+
+        scores = calculate_image_scores(
+            image_path,
+            vae,
+            all_mu,
+            train_image_paths,
+            covariance_inverse
+        )
+
+        d_ssim = scores["d_ssim"]
+        d_mahalanobis = scores["d_mahalanobis"]
+        d_rgb = scores["d_rgb"]
+
+        # Calculate current threshold
+        threshold_used = max(rgb_window) * (1.0 + TOLERANCE)
+
+        # Make ID/OOD prediction
+        if d_rgb > threshold_used:
+            prediction = "OOD"
+        else:
+            prediction = "ID"
+
+        # Update window only for predicted ID images
+        if prediction == "ID":
+
+            rgb_window.append(d_rgb)
+
+            if len(rgb_window) > WINDOW_SIZE:
+                rgb_window.pop(0)
+
+        # Localization only for predicted OOD images
+        if prediction == "OOD":
+
+            predicted_mask, highlighted_image = generate_localization_mask(scores["test_image"], scores["top1_reference"])
+
+            predicted_masks[str(image_path)] = predicted_mask
+            
+
+        # Store detection results
+        detection_records.append({
+            "image_path": str(image_path),
+            "actual_label": get_actual_label(image_path),
+            "prediction": prediction,
+            "d_ssim": d_ssim,
+            "d_mahalanobis": d_mahalanobis,
+            "d_rgb": d_rgb,
+            "threshold_used": threshold_used,
+            "top1_reference_path": scores["top1_reference_path"]
+        })
+
+    return {
+        "segment_name": segment_folder.name,
+        "calibration_images": [str(path) for path in calibration_images],
+        "calibration_records": calibration_records,
+        "initial_rgb_window": [
+            float(record["d_rgb"])
+            for record in calibration_records
+        ],
+        "detection_records": detection_records,
+        "predicted_masks": predicted_masks,
+        
+    }
+
+def run_ood_pipeline(main_folder, vae, all_mu, train_image_paths):
+
+    main_folder = Path(main_folder)
+
+    vae = vae.to(DEVICE)
+    vae.eval()
+
+    if isinstance(all_mu, torch.Tensor):
+        all_mu = all_mu.detach().cpu().numpy()
+
+    all_mu = np.asarray(all_mu, dtype=np.float64)
+
+    train_image_paths = [Path(path) for path in train_image_paths]
+
+    covariance_inverse = calculate_mahalanobis_parameters(all_mu)
+
+    segment_folders = discover_segment_folders(main_folder)
+
+    results = {"segments": {}}
+
+    for segment_folder in segment_folders:
+
+        segment_result = process_one_segment(segment_folder,  vae, all_mu, train_image_paths, covariance_inverse)
+
+        results["segments"][segment_folder.name] = segment_result
+
+    return results
+MAIN_FOLDER = "path/to/your/Main_Folder"
+
+results = run_ood_pipeline(MAIN_FOLDER, vae, all_mu, train_image_paths)
